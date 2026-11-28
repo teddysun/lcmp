@@ -9,7 +9,6 @@
 #
 # Copyright (C) 2023 - 2026 Teddysun <i@teddysun.com>
 set -uo pipefail
-shopt -s inherit_errexit 2>/dev/null || true
 trap _exit_handler INT QUIT TERM
 
 # Configuration & Constants
@@ -263,7 +262,7 @@ initialize_deb() {
     install_packages vim nano tar zip unzip net-tools screen git virt-what wget mtr traceroute iftop htop jq tree
 
     # Configure UFW
-    if ufw status &>/dev/null; then
+    if _exists ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
         _error_detect "ufw allow http"
         _error_detect "ufw allow https"
         _error_detect "ufw allow 443/udp"
@@ -397,16 +396,20 @@ read_db_password() {
 setup_debian_cnf() {
     local db_pass="$1"
     [[ ! -x "/etc/mysql/debian-start" ]] && return 0
+    # Option files do not support escaping quotes, so use double quotes
+    # when the password contains a single quote
+    local quote="'"
+    [[ "${db_pass}" == *"'"* ]] && quote='"'
     cat > "/etc/mysql/debian.cnf" << EOF
 # THIS FILE IS OBSOLETE. STOP USING IT IF POSSIBLE.
 [client]
 host     = localhost
 user     = root
-password = '${db_pass}'
+password = ${quote}${db_pass}${quote}
 [mysql_upgrade]
 host     = localhost
 user     = root
-password = '${db_pass}'
+password = ${quote}${db_pass}${quote}
 EOF
     chmod 600 /etc/mysql/debian.cnf
     _info "Debian maintenance credentials configuration completed"
@@ -434,11 +437,15 @@ configure_mariadb() {
 
     # Create root user with new authentication method
     _info "Create root user with new authentication method"
-    /usr/bin/mariadb -e "GRANT ALL PRIVILEGES ON *.* TO root@'127.0.0.1' IDENTIFIED BY '${db_pass}' WITH GRANT OPTION;"
-    /usr/bin/mariadb -e "GRANT ALL PRIVILEGES ON *.* TO root@'localhost' IDENTIFIED BY '${db_pass}' WITH GRANT OPTION;"
+    # Escape single quotes for SQL string literal
+    local db_pass_sql="${db_pass//\'/\'\'}"
+    /usr/bin/mariadb -e "GRANT ALL PRIVILEGES ON *.* TO root@'127.0.0.1' IDENTIFIED BY '${db_pass_sql}' WITH GRANT OPTION;" >>"${LOG_FILE}" 2>&1 || \
+        _error "Failed to create root@127.0.0.1 user"
+    /usr/bin/mariadb -e "GRANT ALL PRIVILEGES ON *.* TO root@'localhost' IDENTIFIED BY '${db_pass_sql}' WITH GRANT OPTION;" >>"${LOG_FILE}" 2>&1 || \
+        _error "Failed to create root@localhost user"
 
     # Secure installation
-    /usr/bin/mariadb -uroot -p"${db_pass}" 2>/dev/null << EOF
+    /usr/bin/mariadb -uroot -p"${db_pass}" >>"${LOG_FILE}" 2>&1 << EOF || _error "Failed to secure MariaDB installation"
 drop database if exists test;
 delete from mysql.db where user='';
 delete from mysql.db where user='PUBLIC';
@@ -479,7 +486,7 @@ configure_php_deb() {
 
     # Add PHP repository
     if _check_sys debian; then
-        _error_detect "curl -sSLo /usr/share/keyrings/deb.sury.org-php.gpg https://packages.sury.org/php/apt.gpg"
+        _error_detect "curl -fsSLo /usr/share/keyrings/deb.sury.org-php.gpg https://packages.sury.org/php/apt.gpg"
         echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/deb.sury.org-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/php.list
     elif _check_sys ubuntu; then
         _error_detect "add-apt-repository -y ppa:ondrej/php"
@@ -495,7 +502,7 @@ configure_php_deb() {
     install_packages "php${php_ver}-tidy" "php${php_ver}-sqlite3" "php${php_ver}-imagick" "php${php_ver}-grpc" "php${php_ver}-yaml" "php${php_ver}-uuid"
 
     # Create PHP directories
-    _error_detect "mkdir -m770 /var/lib/php/{session,wsdlcache,opcache}"
+    _error_detect "mkdir -p -m770 /var/lib/php/{session,wsdlcache,opcache}"
 }
 
 configure_php_settings() {
@@ -545,11 +552,7 @@ _configure_php_deb_pool() {
     )
     
     for key in "${!pool_settings[@]}"; do
-        if [[ "${key}" == listen.* ]]; then
-            sed -i "s@^;${key}.*@${key} = ${pool_settings[${key}]}@" "${php_conf}"
-        else
-            sed -i "s@^${key}.*@${key} = ${pool_settings[${key}]}@" "${php_conf}"
-        fi
+        sed -i "s@^;\?${key}.*@${key} = ${pool_settings[${key}]}@" "${php_conf}"
     done
     
     sed -i "s@^;php_admin_value\[error_log\].*@php_admin_value[error_log] = /var/log/www-error.log@" "${php_conf}"
@@ -684,7 +687,7 @@ install_mariadb() {
     local -n cnf_path_ref="$2"
 
     _info "Setting up MariaDB repository"
-    _error_detect "curl -sLo mariadb_repo_setup.sh https://dl.lamp.sh/files/mariadb_repo_setup.sh"
+    _error_detect "curl -fsSLo mariadb_repo_setup.sh https://dl.lamp.sh/files/mariadb_repo_setup.sh"
     _error_detect "chmod +x mariadb_repo_setup.sh"
 
     # Fix crypto policy for RHEL 10
@@ -938,7 +941,6 @@ _start_services() {
     if [[ "${install_mariadb_flag}" == "yes" ]]; then
         _error_detect "systemctl enable mariadb"
     fi
-    pkill -9 gpg-agent 2>/dev/null || true
     sleep 3
     # Restart services
     if [[ "${install_php_flag}" == "yes" ]]; then
