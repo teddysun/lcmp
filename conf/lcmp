@@ -10,19 +10,26 @@
 #
 # Copyright (C) 2023 - 2026 Teddysun <i@teddysun.com>
 set -uo pipefail
-shopt -s inherit_errexit 2>/dev/null || true
 trap _exit INT QUIT TERM
+trap clean_temp_mycnf EXIT
+
+caddy_bin="/usr/bin/caddy"
+caddy_conf_dir="/etc/caddy/conf.d"
+caddyfile="/etc/caddy/Caddyfile"
+mariadb_bin="/usr/bin/mariadb"
+php_bin="/usr/bin/php"
+temp_mycnf=""
 
 _red() {
-    printf '\033[1;31;31m%b\033[0m' "$1"
+    printf '\033[1;31m%b\033[0m' "$1"
 }
 
 _green() {
-    printf '\033[1;31;32m%b\033[0m' "$1"
+    printf '\033[1;32m%b\033[0m' "$1"
 }
 
 _yellow() {
-    printf '\033[1;31;33m%b\033[0m' "$1"
+    printf '\033[1;33m%b\033[0m' "$1"
 }
 
 _printargs() {
@@ -55,22 +62,16 @@ _exit() {
     exit 1
 }
 
-# Check if a command exists
-_exists() {
-    command -v "$1" &>/dev/null
-}
-
 _error_detect() {
-    local cmd="$1"
-    _info "${cmd}"
-    if ! eval "${cmd}" 1>/dev/null; then
-        _error "Executing command (${cmd}) failed, please check it and try again."
+    _info "$*"
+    if ! "$@" 1>/dev/null; then
+        _error "Executing command ($*) failed, please check it and try again."
     fi
 }
 
 _sleep_sec() {
-    seconds=$1
-    while [[ "${seconds}" -ge "0" ]]; do
+    local seconds="$1"
+    while [[ "${seconds}" -gt "0" ]]; do
       echo -ne "\r     \r"
       _green "${seconds}"
       seconds=$((seconds - 1))
@@ -170,12 +171,20 @@ _read_validated() {
     done
 }
 
+# Escape a string for safe use inside single-quoted SQL literals
+_sql_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\'/\'\'}"
+    printf '%s' "${s}"
+}
+
 #==============================================================================
 # Command Routing with Case-Insensitive Matching
 #==============================================================================
 
 vhost() {
-    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+    case "${1,,}" in
         add)
             add_vhost
             ;;
@@ -192,7 +201,7 @@ vhost() {
 }
 
 database() {
-    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+    case "${1,,}" in
         add)
             add_database_menu
             add_database
@@ -216,6 +225,16 @@ database() {
 # Virtual Host Management
 #==============================================================================
 
+# Validate Caddy configuration, then restart. Returns non-zero if invalid.
+reload_caddy() {
+    local validate_out
+    if ! validate_out=$("${caddy_bin}" validate --config "${caddyfile}" 2>&1); then
+        printf '%s\n' "${validate_out}"
+        return 1
+    fi
+    _error_detect systemctl restart caddy
+}
+
 add_vhost() {
     # Domain input with validation
     local domain
@@ -224,7 +243,7 @@ add_vhost() {
         "Domain name" \
         '^[a-zA-Z0-9][-a-zA-Z0-9.]*[a-zA-Z0-9]$' \
         "file" \
-        "/etc/caddy/conf.d/" \
+        "${caddy_conf_dir}/" \
         "domain"
     
     _info "Domain name: $(_green "${domain}")"
@@ -234,7 +253,7 @@ add_vhost() {
     local www_domain=""
     if [[ "${domain}" != *.*.* ]] && [[ "${domain}" == *.* ]]; then
         www_domain="www.${domain}"
-        if [[ ! -f "/etc/caddy/conf.d/${www_domain}.conf" ]]; then
+        if [[ ! -f "${caddy_conf_dir}/${www_domain}.conf" ]]; then
             local choice
             read -r -p "[$(date)] Redirect $(_green "${domain}") to $(_green "${www_domain}") (y/n, default: n): " choice
             if [[ "${choice}" =~ ^[Yy]$ ]]; then
@@ -264,23 +283,27 @@ add_vhost() {
         verify_db_password
         add_database_menu
     fi
-    
+
     # Create directories and permissions
     _info "Create Virtual Host directory"
-    _error_detect "mkdir -p ${vhostdir}"
+    _error_detect mkdir -p "${vhostdir}"
     _info "Set permissions of Virtual Host directory"
-    _error_detect "chmod -R 755 ${vhostdir}"
-    _error_detect "chown -R caddy:caddy ${vhostdir}"
-    
+    _error_detect chmod -R 755 "${vhostdir}"
+    _error_detect chown -R caddy:caddy "${vhostdir}"
+
     # Generate config
     add_vhost_config "${domain}" "${www_domain}" "${redirect_www}" "${vhostdir}"
-    
+
+    # Validate config and restart; roll back the new config on failure
+    if ! reload_caddy; then
+        rm -f "${caddy_conf_dir}/${domain}.conf"
+        _error "Caddy configuration validation failed. Rolled back: removed ${caddy_conf_dir}/${domain}.conf"
+    fi
+
     if [[ "${create_database}" =~ ^[Yy]$ ]]; then
         add_database
     fi
-    
-    _error_detect "systemctl restart caddy"
-    
+
     # Output summary
     _info "Virtual Host information:"
     _info "Domain name: $(_green "${domain}")"
@@ -288,7 +311,7 @@ add_vhost() {
         _info "Redirect: $(_green "${domain}") -> $(_green "${www_domain}")"
     fi
     _info "Virtual Host directory: $(_green "${vhostdir}")"
-    _info "Virtual Host config: $(_green "/etc/caddy/conf.d/${domain}.conf")"
+    _info "Virtual Host config: $(_green "${caddy_conf_dir}/${domain}.conf")"
     list_vhost
     if [[ "${create_database}" =~ ^[Yy]$ ]]; then
         _info "Database username: ${database_name}"
@@ -311,7 +334,7 @@ add_vhost_config() {
         redirect_block=$'    @www host '"${domain}"$'\n    redir @www https://'"${www_domain}"$'{uri} permanent\n'
     fi
     
-    cat >"/etc/caddy/conf.d/${domain}.conf" <<EOF
+    cat >"${caddy_conf_dir}/${domain}.conf" <<EOF
 ${domains} {
     header {
         Strict-Transport-Security "max-age=31536000; preload"
@@ -321,9 +344,7 @@ ${domains} {
 ${redirect_block}    root * ${vhostdir}
     encode gzip zstd
     php_fastcgi ${php_sock}
-    file_server {
-        index index.html
-    }
+    file_server
     log {
         output file /var/log/caddy/access_${domain}.log {
             roll_size 32mb
@@ -337,8 +358,10 @@ EOF
 
 list_vhost() {
     _info "Caddy Virtual Host list:"
-    local vhosts=()
-    while IFS=' ' read -r line; do vhosts+=("${line}"); done < <(find /etc/caddy/conf.d/ -name "*.conf" -type f -printf "%f\n" | sed 's/.conf//g' | grep -v "default")
+    local vhosts=() line
+    while IFS= read -r line; do
+        vhosts+=("${line%.conf}")
+    done < <(find "${caddy_conf_dir}" -name "*.conf" -type f ! -name "default.conf" -printf "%f\n")
     if [[ "${#vhosts[@]}" -gt 0 ]]; then
         for i in "${vhosts[@]}"; do
             _info "  $(_green "${i}")"
@@ -351,7 +374,7 @@ list_vhost() {
 del_vhost() {
     local vhostdir
     list_vhost
-    
+
     local domain
     _read_validated \
         "[$(date)] Please enter a domain you want to delete: " \
@@ -361,10 +384,10 @@ del_vhost() {
         "domain"
     
     _info "Domain name: $(_green "${domain}")"
-    
-    if [[ -f "/etc/caddy/conf.d/${domain}.conf" ]]; then
-        vhostdir=$(grep "root \*" "/etc/caddy/conf.d/${domain}.conf" | awk '{print $3}')
-        _error_detect "rm -f /etc/caddy/conf.d/${domain}.conf"
+
+    if [[ -f "${caddy_conf_dir}/${domain}.conf" ]]; then
+        vhostdir=$(awk '/root \*/ {print $3; exit}' "${caddy_conf_dir}/${domain}.conf")
+        _error_detect rm -f "${caddy_conf_dir}/${domain}.conf"
         _info "Domain $(_red "${domain}") has been deleted."
         if [[ -n "${vhostdir}" ]]; then
             _info "Website directory $(_red "${vhostdir}") will not be deleted for security reasons."
@@ -372,7 +395,8 @@ del_vhost() {
             _info "Website directory will not be deleted for security reasons."
         fi
         _info "You need to manually delete the website files."
-        systemctl restart caddy >/dev/null 2>&1
+        _info "Access log $(_red "/var/log/caddy/access_${domain}.log") is also kept, delete it manually if not needed."
+        reload_caddy
     else
         _error "Domain: ${domain} does not exist."
     fi
@@ -383,37 +407,38 @@ del_vhost() {
 #==============================================================================
 
 make_temp_mycnf() {
-    cat >/tmp/.my.cnf<<EOF
+    local password="$1"
+    # mktemp creates the file with mode 600 from the start
+    temp_mycnf=$(mktemp /tmp/.lcmp_my.XXXXXX.cnf)
+    # Escape for my.cnf option-file parsing: backslash and single quote
+    password="${password//\\/\\\\}"
+    password="${password//\'/\'\'}"
+    cat >"${temp_mycnf}" <<EOF
 [client]
 user=root
-password='$1'
+password='${password}'
 EOF
-    chmod 600 /tmp/.my.cnf
+    chmod 600 "${temp_mycnf}"
 }
 
 clean_temp_mycnf() {
-    [[ -s "/tmp/.my.cnf" ]] && rm -f /tmp/.my.cnf
-    [[ -s "/tmp/.mysql.tmp" ]] && rm -f /tmp/.mysql.tmp
-}
-
-do_query() {
-    echo "$1" >/tmp/.mysql.tmp
-    chmod 600 /tmp/.mysql.tmp
-    /usr/bin/mariadb --defaults-file=/tmp/.my.cnf </tmp/.mysql.tmp
-    return $?
+    if [[ -n "${temp_mycnf:-}" && -e "${temp_mycnf}" ]]; then
+        rm -f "${temp_mycnf}"
+        temp_mycnf=""
+    fi
 }
 
 run_sql() {
     local sql_content="$1"
     local success_msg="$2"
     local fail_msg="$3"
-    
+
     local tmpfile
     tmpfile=$(mktemp /tmp/.lcmp.XXXXXX.sql)
     echo "${sql_content}" > "${tmpfile}"
     chmod 600 "${tmpfile}"
-    
-    if /usr/bin/mariadb --defaults-file=/tmp/.my.cnf < "${tmpfile}" >/dev/null 2>&1; then
+
+    if "${mariadb_bin}" --defaults-file="${temp_mycnf}" < "${tmpfile}" >/dev/null 2>&1; then
         _info "${success_msg}"
     else
         _info "${fail_msg}"
@@ -422,18 +447,16 @@ run_sql() {
 }
 
 verify_db_password() {
-    local status=1
-    while [[ ${status} -eq 1 ]]; do
-        local db_root_password
+    local db_root_password
+    while true; do
         read -s -r -p "[$(date)] Please input current root password of Database (password will not shown): " db_root_password
         echo
-        if ! /usr/bin/mariadb -uroot -p"${db_root_password}" -e "exit" >/dev/null 2>&1; then
-            _red "MariaDB root password is incorrect, Please check it and try again.\n"
-            continue
-        fi
         make_temp_mycnf "${db_root_password}"
-        do_query "exit"
-        status=$?
+        # Verify via defaults-file so the password never appears in the process list
+        if "${mariadb_bin}" --defaults-file="${temp_mycnf}" -e "exit" >/dev/null 2>&1; then
+            return 0
+        fi
+        _red "MariaDB root password is incorrect, Please check it and try again.\n"
     done
 }
 
@@ -441,31 +464,38 @@ enter_database_name() {
     _read_validated \
         "[$(date)] Please input database name: " \
         "Database name" \
-        "" "" "" \
+        '^[a-zA-Z0-9_]+$' \
+        "" "" \
         "database_name"
 }
 
 add_database_menu() {
     enter_database_name
     _info "You will create a MariaDB database and a user with same name: $(_green "${database_name}")"
-    
+
     local password_input
     read -s -r -p "[$(date)] Please input password for MariaDB user ${database_name} (password will not shown): " password_input
-    mysql_password="${password_input:-${database_name}}"
     echo
+    if [[ -z "${password_input}" ]]; then
+        password_input="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16 || true)"
+        _info "No password given, generated a random one."
+    fi
+    mysql_password="${password_input}"
     _info "MariaDB database $(_green "${database_name}")'s password: ${mysql_password}"
 }
 
 add_database() {
-    local sql_content
+    local db_name_esc db_pass_esc sql_content
+    db_name_esc=$(_sql_escape "${database_name}")
+    db_pass_esc=$(_sql_escape "${mysql_password}")
     sql_content=$(cat <<EOF
-CREATE USER '${database_name}'@'localhost' IDENTIFIED BY '${mysql_password}';
-CREATE USER '${database_name}'@'127.0.0.1' IDENTIFIED BY '${mysql_password}';
-GRANT USAGE ON *.* TO '${database_name}'@'localhost' IDENTIFIED BY '${mysql_password}';
-GRANT USAGE ON *.* TO '${database_name}'@'127.0.0.1' IDENTIFIED BY '${mysql_password}';
+CREATE USER IF NOT EXISTS '${db_name_esc}'@'localhost' IDENTIFIED BY '${db_pass_esc}';
+CREATE USER IF NOT EXISTS '${db_name_esc}'@'127.0.0.1' IDENTIFIED BY '${db_pass_esc}';
+ALTER USER '${db_name_esc}'@'localhost' IDENTIFIED BY '${db_pass_esc}';
+ALTER USER '${db_name_esc}'@'127.0.0.1' IDENTIFIED BY '${db_pass_esc}';
 CREATE DATABASE IF NOT EXISTS \`${database_name}\`;
-GRANT ALL PRIVILEGES ON \`${database_name}\`.* TO '${database_name}'@'localhost';
-GRANT ALL PRIVILEGES ON \`${database_name}\`.* TO '${database_name}'@'127.0.0.1';
+GRANT ALL PRIVILEGES ON \`${database_name}\`.* TO '${db_name_esc}'@'localhost';
+GRANT ALL PRIVILEGES ON \`${database_name}\`.* TO '${db_name_esc}'@'127.0.0.1';
 FLUSH PRIVILEGES;
 EOF
 )
@@ -475,7 +505,7 @@ EOF
 }
 
 list_database() {
-    if /usr/bin/mariadb --defaults-file=/tmp/.my.cnf -e "SHOW DATABASES;"; then
+    if "${mariadb_bin}" --defaults-file="${temp_mycnf}" -e "SHOW DATABASES;"; then
         _info "List all databases successfully."
     else
         _info "List all databases failed."
@@ -490,14 +520,15 @@ del_database() {
         _error "MariaDB system database $(_red "${database_name}") cannot be deleted."
     fi
     
-    _info "Your will delete a MariaDB database and a user with same name: ${database_name}"
+    _info "You will delete a MariaDB database and a user with same name: ${database_name}"
     _info "Wait 10 seconds, Press ctrl+c to cancel ..."
     _sleep_sec 10
-    
-    local sql_content
+
+    local db_name_esc sql_content
+    db_name_esc=$(_sql_escape "${database_name}")
     sql_content=$(cat <<EOF
-DROP USER '${database_name}'@'127.0.0.1';
-DROP USER '${database_name}'@'localhost';
+DROP USER IF EXISTS '${db_name_esc}'@'127.0.0.1';
+DROP USER IF EXISTS '${db_name_esc}'@'localhost';
 DROP DATABASE IF EXISTS \`${database_name}\`;
 FLUSH PRIVILEGES;
 EOF
@@ -523,10 +554,12 @@ edit_database() {
         "database_username_passwd" \
         "secret"
     
-    local sql_content
+    local db_user_esc db_pass_esc sql_content
+    db_user_esc=$(_sql_escape "${database_username}")
+    db_pass_esc=$(_sql_escape "${database_username_passwd}")
     sql_content=$(cat <<EOF
-SET PASSWORD FOR '${database_username}'@'127.0.0.1' = PASSWORD('${database_username_passwd}');
-SET PASSWORD FOR '${database_username}'@'localhost' = PASSWORD('${database_username_passwd}');
+ALTER USER '${db_user_esc}'@'127.0.0.1' IDENTIFIED BY '${db_pass_esc}';
+ALTER USER '${db_user_esc}'@'localhost' IDENTIFIED BY '${db_pass_esc}';
 FLUSH PRIVILEGES;
 EOF
 )
@@ -549,10 +582,10 @@ manage_services() {
     for svc in "${services[@]}"; do
         case "${action}" in
             start)
-                _error_detect "systemctl start ${svc}"
+                _error_detect systemctl start "${svc}"
                 ;;
             stop)
-                _error_detect "systemctl stop ${svc}"
+                _error_detect systemctl stop "${svc}"
                 ;;
             status)
                 _info "systemctl status ${svc}"
@@ -585,13 +618,13 @@ lcmp_status() {
 
 lcmp_version() {
     _info "$(_green "Caddy") version:"
-    [[ -x "/usr/bin/caddy" ]] && /usr/bin/caddy version || true
+    [[ -x "${caddy_bin}" ]] && "${caddy_bin}" version
     echo
     _info "$(_green "MariaDB") version:"
-    [[ -x "/usr/bin/mariadb" ]] && /usr/bin/mariadb --version || true
+    [[ -x "${mariadb_bin}" ]] && "${mariadb_bin}" --version
     echo
     _info "$(_green "PHP") version:"
-    [[ -x "/usr/bin/php" ]] && /usr/bin/php -v || true
+    [[ -x "${php_bin}" ]] && "${php_bin}" -v
 }
 
 check_env() {
@@ -601,7 +634,7 @@ check_env() {
     elif _check_sys debian || _check_sys ubuntu; then
         php_sock="unix//run/php/php-fpm.sock"
         local php_ver
-        php_ver="$(/usr/bin/php -v | head -n1 | awk '{print $2}' | cut -d. -f1-2)"
+        php_ver="$("${php_bin}" -v | head -n1 | awk '{print $2}' | cut -d. -f1-2)"
         php_fpm="php${php_ver}-fpm"
     else
         _error "Unsupported OS. Please use Enterprise Linux 8+, Debian 11+, or Ubuntu 22.04+"
@@ -650,7 +683,7 @@ main() {
 
     check_env
 
-    case "$(echo "${arg1}" | tr '[:upper:]' '[:lower:]')" in
+    case "${arg1,,}" in
         start)
             lcmp_start
             ;;
@@ -670,9 +703,13 @@ main() {
             vhost "${arg2}"
             ;;
         db)
+            # Validate the subcommand before asking for the root password
+            case "${arg2,,}" in
+                add|list|del|edit) ;;
+                *) _error "Usage: lcmp db [add|list|del|edit]" ;;
+            esac
             verify_db_password
             database "${arg2}"
-            clean_temp_mycnf
             ;;
         *)
             show_usage
