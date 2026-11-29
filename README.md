@@ -50,7 +50,7 @@
 |-------------|----------|
 | **Enterprise Linux** | 8 / 9 / 10 (CentOS Stream, RHEL, Rocky Linux, AlmaLinux, Oracle Linux) |
 | **Debian** | 12 / 13 |
-| **Ubuntu** | 22.04 / 24.04 |
+| **Ubuntu** | 22.04 / 24.04 / 26.04 |
 
 ---
 
@@ -74,6 +74,8 @@
 | **MariaDB** | 10.11, 11.4, 11.8 | [MariaDB Repository](https://dlm.mariadb.com/browse/mariadb_server/) |
 | **PHP** | 7.4, 8.0, 8.1, 8.2, 8.3, 8.4, 8.5 | [Remi Repository](https://rpms.remirepo.net/) (RPM) / [deb.sury.org](https://deb.sury.org/) (DEB) |
 
+> **Note:** On Ubuntu 26.04, only MariaDB 11.8 is available (10.11 and 11.4 do not provide packages for resolute).
+
 ---
 
 ## Supported Architecture
@@ -95,7 +97,7 @@ chmod +x *.sh
 ./lcmp.sh
 ```
 
-### Debian 12 ~ 13 / Ubuntu 22.04 ~ 24.04
+### Debian 12 ~ 13 / Ubuntu 22.04 ~ 26.04
 
 ```bash
 apt-get -y install wget git
@@ -127,7 +129,7 @@ chown root:caddy /var/lib/php/{session,wsdlcache,opcache}
 dnf module switch-to php:remi-8.4
 ```
 
-### Debian 12 ~ 13 / Ubuntu 22.04 ~ 24.04
+### Debian 12 ~ 13 / Ubuntu 22.04 ~ 26.04
 
 ```bash
 # Upgrade individual components
@@ -151,7 +153,7 @@ dnf remove -y MariaDB-*
 dnf remove -y php-*
 ```
 
-### Debian 12 ~ 13 / Ubuntu 22.04 ~ 24.04
+### Debian 12 ~ 13 / Ubuntu 22.04 ~ 26.04
 
 ```bash
 apt-get remove -y caddy
