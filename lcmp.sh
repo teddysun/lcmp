@@ -470,15 +470,12 @@ EOF
 
 configure_php_rhel() {
     local php_ver="$1"
+    local rhel_ver
+    rhel_ver=$(_get_os_version)
+    rhel_ver="${rhel_ver%%.*}"
 
     # Install Remi repository
-    if get_rhelversion 8; then
-        _error_detect "dnf install -y https://rpms.remirepo.net/enterprise/remi-release-8.rpm"
-    elif get_rhelversion 9; then
-        _error_detect "dnf install -y https://rpms.remirepo.net/enterprise/remi-release-9.rpm"
-    elif get_rhelversion 10; then
-        _error_detect "dnf install -y https://rpms.remirepo.net/enterprise/remi-release-10.rpm"
-    fi
+    _error_detect "dnf install -y https://rpms.remirepo.net/enterprise/remi-release-${rhel_ver}.rpm"
 
     _error_detect "dnf module reset -y php"
     _error_detect "dnf module install -y php:remi-${php_ver}"
