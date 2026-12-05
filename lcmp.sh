@@ -637,9 +637,7 @@ configure_caddy_site_conf() {
     root * /data/www/default
     encode gzip zstd
     ${php_directive}
-    file_server {
-        index index.html
-    }
+    file_server
     log {
         output file /var/log/caddy/access.log {
             roll_size 32mb
